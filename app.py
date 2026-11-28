@@ -44,10 +44,6 @@ pals = list(unique_pals_by_key.values())
 
 males = [p for p in pals if p.get("gender") == "Male"]
 females = [p for p in pals if p.get("gender") == "Female"]
-all_parent_options = {
-    p["id"]: f"{p['pal_name']} ({':blue[♂]' if p['gender'] == 'Male' else ':red[♀]'})"
-    for p in males + females
-}
 
 # Map completed combos by unordered parent pair -> list of registered offspring (max 2: M & F)
 completed_combos: dict[frozenset, list[dict]] = {}
@@ -91,6 +87,18 @@ valid_pairs = [
     if not is_same_pal(m, f)
 ]
 
+# Compute remaining incomplete slots (max 2 per valid pair) for each parent Pal
+incomplete_counts_by_pal: dict[str, int] = {p["id"]: 0 for p in males + females}
+for m, f in valid_pairs:
+    pair_key = frozenset([m["id"], f["id"]])
+    registered_count = min(len(completed_combos.get(pair_key, [])), 2)
+    remaining = 2 - registered_count
+    incomplete_counts_by_pal[m["id"]] += remaining
+    incomplete_counts_by_pal[f["id"]] += remaining
+
+parent_ids = [p["id"] for p in males + females]
+parent_meta = {p["id"]: p for p in males + females}
+
 # Main Combo Matrix Header & Progress
 st.title("🧬 Palworld Breeding Combo Tracker")
 total_combos = len(valid_pairs)
@@ -112,15 +120,19 @@ st.caption(
 if total_combos > 0:
     st.progress(fully_completed_count / total_combos)
 
-if not valid_pairs:
+if not valid_pairs or not parent_ids:
     st.info("Add distinct Male and Female Pals above to generate valid combinations.")
 else:
-    # Filter Controls
-    f_col1, f_col2 = st.columns([2, 1])
+    # Filter Controls (No "All Pals" option; shows incomplete count per Pal)
+    f_col1, f_col2 = st.columns([2.5, 1])
     selected_parent_id = f_col1.selectbox(
         "Show combos involving:",
-        options=[""] + list(all_parent_options.keys()),
-        format_func=lambda pid: "All Pals" if pid == "" else all_parent_options[pid],
+        options=parent_ids,
+        format_func=lambda pid: (
+            f"{parent_meta[pid]['pal_name']} "
+            f"({':blue[♂]' if parent_meta[pid]['gender'] == 'Male' else ':red[♀]'}) "
+            f"— {incomplete_counts_by_pal.get(pid, 0)} incomplete"
+        ),
     )
     hide_completed = f_col2.toggle("Hide completed (🟢)", value=False)
 
@@ -138,7 +150,7 @@ else:
     gender_options = ["Male", "Female"]
 
     for m, f in valid_pairs:
-        if selected_parent_id and selected_parent_id not in (m["id"], f["id"]):
+        if selected_parent_id not in (m["id"], f["id"]):
             continue
 
         pair_key = frozenset([m["id"], f["id"]])
@@ -161,7 +173,7 @@ else:
             elif len(registered_children) == 1:
                 st.markdown("🟡")
             else:
-                st.markdown("🟠")
+                st.markdown("🔴")
 
         with col_pair:
             st.markdown(f"**{m['pal_name']}** :blue[♂] × **{f['pal_name']}** :red[♀]")
