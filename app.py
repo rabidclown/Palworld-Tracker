@@ -21,7 +21,6 @@ def species_key(pal_ref: str | None) -> str:
     if not pal_ref:
         return ""
     raw = pal_ref.strip()
-    # Handle legacy/hashed IDs like "Bakemi_Female__a1b2c3d4e5" or "Bakemi_Female"
     base = raw.split("__", 1)[0]
     if base.endswith("_Male"):
         base = base[: -len("_Male")]
@@ -83,11 +82,17 @@ pals = list(unique_pals_by_key.values())
 males = [p for p in pals if p.get("gender") == "Male"]
 females = [p for p in pals if p.get("gender") == "Female"]
 
-# Map completed combos by gender-agnostic species pair -> list of registered offspring
+# Map completed combos by gender-agnostic species pair -> deduplicated offspring
 completed_combos: dict[frozenset[str], list[dict]] = {}
+seen_combo_ids: set[str] = set()
 for p in raw_pals:
     if not p.get("complete"):
         continue
+    pid = p.get("id")
+    if pid:
+        if pid in seen_combo_ids:
+            continue
+        seen_combo_ids.add(pid)
     pair_key = combo_species_key(p.get("parent_1"), p.get("parent_2"))
     if pair_key:
         completed_combos.setdefault(pair_key, []).append(p)
@@ -130,17 +135,37 @@ for m in males:
 
 valid_pairs = list(valid_pairs_by_species.values())
 
-# Compute remaining incomplete slots (max 2 per species pair) for each parent Pal
-incomplete_counts_by_pal: dict[str, int] = {p["id"]: 0 for p in males + females}
+# Track species by gender and compute incomplete slots per (gender, species)
+species_by_gender: dict[str, dict[str, str]] = {"Male": {}, "Female": {}}
+incomplete_by_gender_species: dict[str, dict[str, int]] = {
+    "Male": {},
+    "Female": {},
+}
+
+for p in males:
+    sp = species_key(p["pal_name"])
+    if sp:
+        species_by_gender["Male"][sp] = p["pal_name"].strip()
+        incomplete_by_gender_species["Male"].setdefault(sp, 0)
+
+for p in females:
+    sp = species_key(p["pal_name"])
+    if sp:
+        species_by_gender["Female"][sp] = p["pal_name"].strip()
+        incomplete_by_gender_species["Female"].setdefault(sp, 0)
+
 for m, f in valid_pairs:
-    sp_key = frozenset([species_key(m["pal_name"]), species_key(f["pal_name"])])
+    m_sp = species_key(m["pal_name"])
+    f_sp = species_key(f["pal_name"])
+    sp_key = frozenset([m_sp, f_sp])
     registered_count = min(len(completed_combos.get(sp_key, [])), 2)
     remaining = 2 - registered_count
-    incomplete_counts_by_pal[m["id"]] += remaining
-    incomplete_counts_by_pal[f["id"]] += remaining
-
-parent_ids = [p["id"] for p in males + females]
-parent_meta = {p["id"]: p for p in males + females}
+    incomplete_by_gender_species["Male"][m_sp] = (
+        incomplete_by_gender_species["Male"].get(m_sp, 0) + remaining
+    )
+    incomplete_by_gender_species["Female"][f_sp] = (
+        incomplete_by_gender_species["Female"].get(f_sp, 0) + remaining
+    )
 
 # Main Combo Matrix Header & Progress
 st.title("🧬 Palworld Breeding Combo Tracker")
@@ -148,12 +173,22 @@ total_combos = len(valid_pairs)
 fully_completed_count = sum(
     1
     for m, f in valid_pairs
-    if len(completed_combos.get(frozenset([species_key(m["pal_name"]), species_key(f["pal_name"])]), [])) >= 2
+    if len(
+        completed_combos.get(
+            frozenset([species_key(m["pal_name"]), species_key(f["pal_name"])]), []
+        )
+    )
+    >= 2
 )
 partial_count = sum(
     1
     for m, f in valid_pairs
-    if len(completed_combos.get(frozenset([species_key(m["pal_name"]), species_key(f["pal_name"])]), [])) == 1
+    if len(
+        completed_combos.get(
+            frozenset([species_key(m["pal_name"]), species_key(f["pal_name"])]), []
+        )
+    )
+    == 1
 )
 
 st.caption(
@@ -163,150 +198,177 @@ st.caption(
 if total_combos > 0:
     st.progress(fully_completed_count / total_combos)
 
-if not valid_pairs or not parent_ids:
+if not valid_pairs:
     st.info("Add distinct Male and Female Pals above to generate valid combinations.")
 else:
-    f_col1, f_col2 = st.columns([2.5, 1])
-    selected_parent_id = f_col1.selectbox(
-        "Show combos involving:",
-        options=parent_ids,
-        format_func=lambda pid: (
-            f"{parent_meta[pid]['pal_name']} "
-            f"({':blue[♂]' if parent_meta[pid]['gender'] == 'Male' else ':red[♀]'}) "
-            f"— {incomplete_counts_by_pal.get(pid, 0)} incomplete"
-        ),
-    )
-    hide_completed = f_col2.toggle("Hide completed (🟢)", value=False)
+    f_toggle, f_dropdown, f_hide = st.columns([1.2, 2.5, 1.0])
+
+    selected_gender = f_toggle.segmented_control(
+        "Filter gender",
+        options=["Male", "Female"],
+        default="Male",
+        format_func=format_gender,
+        selection_mode="single",
+        label_visibility="collapsed",
+    ) or "Male"
+
+    gender_species_map = species_by_gender[selected_gender]
+    species_options = sorted(gender_species_map.keys())
+
+    if not species_options:
+        st.info(f"No {selected_gender} Pals in pool.")
+        selected_species = None
+        hide_completed = f_hide.toggle("Hide completed (🟢)", value=False)
+    else:
+        selected_species = f_dropdown.selectbox(
+            f"Show combos involving ({selected_gender}):",
+            options=species_options,
+            format_func=lambda sp: (
+                f"{gender_species_map[sp]} — "
+                f"{incomplete_by_gender_species[selected_gender].get(sp, 0)} incomplete"
+            ),
+        )
+        hide_completed = f_hide.toggle("Hide completed (🟢)", value=False)
 
     st.divider()
 
-    h_status, h_pair, h_name, h_gender, h_action = st.columns([0.6, 3.0, 2.5, 2.2, 1.5])
-    h_status.markdown("**Status**")
-    h_pair.markdown("**Parent Pair (:blue[♂] × :red[♀])**")
-    h_name.markdown("**Offspring Name**")
-    h_gender.markdown("**Gender**")
-    h_action.markdown("**Action**")
-
-    visible_rows = 0
-    gender_options = ["Male", "Female"]
-    selected_species = species_key(parent_meta[selected_parent_id]["pal_name"])
-
-    for m, f in valid_pairs:
-        m_sp = species_key(m["pal_name"])
-        f_sp = species_key(f["pal_name"])
-        if selected_species not in (m_sp, f_sp):
-            continue
-
-        sp_key = frozenset([m_sp, f_sp])
-        combo_uid = "__".join(sorted([m_sp, f_sp]))
-        registered_children = completed_combos.get(sp_key, [])
-        registered_genders = {c.get("gender") for c in registered_children}
-        is_fully_complete = len(registered_children) >= 2
-
-        if hide_completed and is_fully_complete:
-            continue
-
-        visible_rows += 1
-        col_status, col_pair, col_name, col_gender, col_action = st.columns(
+    if selected_species:
+        h_status, h_pair, h_name, h_gender, h_action = st.columns(
             [0.6, 3.0, 2.5, 2.2, 1.5]
         )
+        h_status.markdown("**Status**")
+        h_pair.markdown("**Parent Pair (:blue[♂] × :red[♀])**")
+        h_name.markdown("**Offspring Name**")
+        h_gender.markdown("**Gender**")
+        h_action.markdown("**Action**")
 
-        with col_status:
-            if is_fully_complete:
-                st.markdown("🟢")
-            elif len(registered_children) == 1:
-                st.markdown("🟡")
-            else:
-                st.markdown("🔴")
+        visible_rows = 0
+        gender_options = ["Male", "Female"]
 
-        with col_pair:
-            st.markdown(f"**{m['pal_name']}** :blue[♂] × **{f['pal_name']}** :red[♀]")
-            if registered_children:
-                badges = ", ".join(
-                    f"{c['pal_name']} ({':blue[♂]' if c.get('gender') == 'Male' else ':red[♀]'})"
-                    for c in registered_children
-                )
-                st.caption(f"Registered ({len(registered_children)}/2): {badges}")
+        for m, f in valid_pairs:
+            m_sp = species_key(m["pal_name"])
+            f_sp = species_key(f["pal_name"])
 
-        latest_child = registered_children[-1] if registered_children else None
-        default_name = latest_child["pal_name"] if latest_child else ""
+            # Match strictly against the chosen gender's side of the pair
+            if selected_gender == "Male" and m_sp != selected_species:
+                continue
+            if selected_gender == "Female" and f_sp != selected_species:
+                continue
 
-        available_genders = [g for g in gender_options if g not in registered_genders]
-        default_gender_idx = (
-            gender_options.index(latest_child["gender"])
-            if is_fully_complete and latest_child and latest_child.get("gender") in gender_options
-            else None
-        )
+            sp_key = frozenset([m_sp, f_sp])
+            combo_uid = "__".join(sorted([m_sp, f_sp]))
+            registered_children = completed_combos.get(sp_key, [])
+            registered_genders = {c.get("gender") for c in registered_children}
+            is_fully_complete = len(registered_children) >= 2
 
-        with col_name:
-            child_name = st.text_input(
-                "Offspring Name",
-                value=default_name,
-                key=f"name_{combo_uid}_{len(registered_children)}",
-                label_visibility="collapsed",
-                placeholder="Enter hatched Pal name...",
-                disabled=is_fully_complete,
+            if hide_completed and is_fully_complete:
+                continue
+
+            visible_rows += 1
+            col_status, col_pair, col_name, col_gender, col_action = st.columns(
+                [0.6, 3.0, 2.5, 2.2, 1.5]
             )
 
-        with col_gender:
-            if is_fully_complete:
-                child_gender = st.radio(
-                    "Offspring Gender",
-                    options=gender_options,
-                    index=default_gender_idx,
-                    format_func=format_gender,
-                    horizontal=True,
-                    key=f"gender_{combo_uid}_done",
-                    label_visibility="collapsed",
-                    disabled=True,
-                )
-            else:
-                child_gender = st.radio(
-                    "Offspring Gender",
-                    options=available_genders,
-                    index=None,
-                    format_func=format_gender,
-                    horizontal=True,
-                    key=f"gender_{combo_uid}_{len(registered_children)}",
-                    label_visibility="collapsed",
-                )
+            with col_status:
+                if is_fully_complete:
+                    st.markdown("🟢")
+                elif len(registered_children) == 1:
+                    st.markdown("🟡")
+                else:
+                    st.markdown("🔴")
 
-        with col_action:
-            same_gender_blocked = child_gender in registered_genders
-            can_register = (
-                bool(child_name.strip())
-                and bool(child_gender)
-                and not is_fully_complete
-                and not same_gender_blocked
-            )
-            button_label = (
-                "Full (2/2)"
+            with col_pair:
+                st.markdown(
+                    f"**{m['pal_name']}** :blue[♂] × **{f['pal_name']}** :red[♀]"
+                )
+                if registered_children:
+                    badges = ", ".join(
+                        f"{c['pal_name']} ({':blue[♂]' if c.get('gender') == 'Male' else ':red[♀]'})"
+                        for c in registered_children
+                    )
+                    st.caption(f"Registered ({len(registered_children)}/2): {badges}")
+
+            latest_child = registered_children[-1] if registered_children else None
+            default_name = latest_child["pal_name"] if latest_child else ""
+
+            available_genders = [g for g in gender_options if g not in registered_genders]
+            default_gender_idx = (
+                gender_options.index(latest_child["gender"])
                 if is_fully_complete
-                else f"Register ({len(registered_children)}/2)"
+                and latest_child
+                and latest_child.get("gender") in gender_options
+                else None
             )
-            if st.button(
-                button_label,
-                key=f"btn_{combo_uid}_{len(registered_children)}",
-                disabled=not can_register,
-                use_container_width=True,
-            ):
-                clean_child = child_name.strip()
-                child_id = recipe_pal_id(
-                    clean_child,
-                    child_gender,
-                    m["pal_name"],
-                    f["pal_name"],
+
+            with col_name:
+                child_name = st.text_input(
+                    "Offspring Name",
+                    value=default_name,
+                    key=f"name_{combo_uid}_{len(registered_children)}",
+                    label_visibility="collapsed",
+                    placeholder="Enter hatched Pal name...",
+                    disabled=is_fully_complete,
                 )
 
-                db_obj.upsert_pal(
-                    pal_id=child_id,
-                    pal_name=clean_child,
-                    gender=child_gender,
-                    parent_1=m["id"],
-                    parent_2=f["id"],
-                    complete=True,
-                )
-                st.rerun()
+            with col_gender:
+                if is_fully_complete:
+                    child_gender = st.radio(
+                        "Offspring Gender",
+                        options=gender_options,
+                        index=default_gender_idx,
+                        format_func=format_gender,
+                        horizontal=True,
+                        key=f"gender_{combo_uid}_done",
+                        label_visibility="collapsed",
+                        disabled=True,
+                    )
+                else:
+                    child_gender = st.radio(
+                        "Offspring Gender",
+                        options=available_genders,
+                        index=None,
+                        format_func=format_gender,
+                        horizontal=True,
+                        key=f"gender_{combo_uid}_{len(registered_children)}",
+                        label_visibility="collapsed",
+                    )
 
-    if visible_rows == 0:
-        st.info("No matching combinations under the current filters.")
+            with col_action:
+                same_gender_blocked = child_gender in registered_genders
+                can_register = (
+                    bool(child_name.strip())
+                    and bool(child_gender)
+                    and not is_fully_complete
+                    and not same_gender_blocked
+                )
+                button_label = (
+                    "Full (2/2)"
+                    if is_fully_complete
+                    else f"Register ({len(registered_children)}/2)"
+                )
+                if st.button(
+                    button_label,
+                    key=f"btn_{combo_uid}_{len(registered_children)}",
+                    disabled=not can_register,
+                    use_container_width=True,
+                ):
+                    clean_child = child_name.strip()
+                    child_id = recipe_pal_id(
+                        clean_child,
+                        child_gender,
+                        m["pal_name"],
+                        f["pal_name"],
+                    )
+
+                    db_obj.upsert_pal(
+                        pal_id=child_id,
+                        pal_name=clean_child,
+                        gender=child_gender,
+                        parent_1=m["id"],
+                        parent_2=f["id"],
+                        complete=True,
+                    )
+                    st.rerun()
+
+        if visible_rows == 0:
+            st.info("No matching combinations under the current filters.")
